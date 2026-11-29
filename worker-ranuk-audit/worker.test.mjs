@@ -235,3 +235,27 @@ test("/agency sin permiso subscription_read: acceso 35 días desde el pago, sin 
   const html = await (await call("/agency", form({ session_id: "cs_live_ag", domain: "cliente.es" }))).text();
   assert.match(html, /no está activa/);
 });
+
+test("SEO: portada con canonical, hreflang es/en/it, description y JSON-LD con la oferta real", async () => {
+  const html = await (await call("/?lang=en")).text();
+  assert.match(html, /<link rel="canonical" href="https:\/\/audit\.ranuk\.dev\/\?lang=en">/);
+  for (const l of ["es", "en", "it", "x-default"]) assert.match(html, new RegExp(`hreflang="${l}"`));
+  assert.match(html, /<meta name="description" content="Scan any domain/);
+  const ld = JSON.parse(html.match(/application\/ld\+json">(.*?)<\/script>/s)[1]);
+  assert.equal(ld["@type"], "WebApplication");
+  assert.equal(ld.offers[0].price, "9.00");
+});
+
+test("SEO: resultado de escaneo de un dominio ajeno no se indexa", async () => {
+  const html = await (await call("/?domain=example.com")).text();
+  assert.match(html, /<meta name="robots" content="noindex, follow">/);
+  assert.doesNotMatch(html, /rel="canonical"/);
+});
+
+test("SEO: sitemap.xml lista las 3 portadas y la muestra, y robots lo declara", async () => {
+  const xml = await (await call("/sitemap.xml")).text();
+  assert.match(xml, /<loc>https:\/\/audit\.ranuk\.dev\/<\/loc>/);
+  assert.match(xml, /\/\?lang=it<\/loc>/);
+  assert.match(xml, /\/sample<\/loc>/);
+  assert.match(await (await call("/robots.txt")).text(), /Sitemap: https:\/\/audit\.ranuk\.dev\/sitemap\.xml/);
+});

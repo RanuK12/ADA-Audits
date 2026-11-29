@@ -714,6 +714,7 @@ function renderReportHtml(data, { forEmail = false, agencyName = "", isSample = 
   <meta charset="utf-8">
   <title>Dossier Técnico WCAG 2.1 AA / EAA — ${escapeHtml(data.domain)}</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  ${isSample && !forEmail ? seoHead({ l: "es", title: "Ejemplo de dossier WCAG 2.1 AA / EAA completo", description: "Así es el informe técnico de accesibilidad de 9 €: cada barrera con el criterio WCAG, el código antes y después y el orden de corrección.", path: "/sample" }) : '<meta name="robots" content="noindex">'}
   <style>
     body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #f1f5f9; color: #1e293b; margin: 0; padding: 24px; line-height: 1.6; }
     .container { max-width: 860px; margin: 0 auto; background: #ffffff; border-radius: 14px; border: 1px solid #cbd5e1; padding: 38px; box-shadow: 0 10px 25px -5px rgba(0,0,0,0.06); }
@@ -928,6 +929,52 @@ const I18N = {
   },
 };
 
+
+// SEO del portal: una URL canónica por idioma, hreflang entre las tres, y noindex en los
+// resultados de escaneo (?domain=), que son infinitos, finos y con dominios de terceros.
+const SITE = "https://audit.ranuk.dev";
+function portalUrl(l) { return l === "es" ? `${SITE}/` : `${SITE}/?lang=${l}`; }
+function seoHead({ l, title, description, indexable = true, path = "/" }) {
+  const canonical = path === "/" ? portalUrl(l) : `${SITE}${path}`;
+  const alts = path === "/"
+    ? ["es", "en", "it"].map((x) => `<link rel="alternate" hreflang="${x}" href="${portalUrl(x)}">`).join("\n  ")
+      + `\n  <link rel="alternate" hreflang="x-default" href="${portalUrl("en")}">`
+    : "";
+  const ld = path === "/" ? `<script type="application/ld+json">${JSON.stringify({
+    "@context": "https://schema.org",
+    "@type": "WebApplication",
+    name: title,
+    url: canonical,
+    description,
+    applicationCategory: "DeveloperApplication",
+    operatingSystem: "Web",
+    inLanguage: l,
+    offers: [
+      { "@type": "Offer", name: "WCAG 2.1 AA / EAA report", price: "9.00", priceCurrency: "EUR" },
+      { "@type": "Offer", name: "Free live scan", price: "0", priceCurrency: "EUR" },
+    ],
+    provider: { "@type": "Organization", name: "Ranuk IT Solutions", url: "https://ranuk.dev" },
+  }).replace(/</g, "\\u003c")}</script>` : "";
+  return `<meta name="description" content="${escapeHtml(description)}">
+  ${indexable ? `<link rel="canonical" href="${canonical}">` : '<meta name="robots" content="noindex, follow">'}
+  ${indexable ? alts : ""}
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Ranuk IT Solutions">
+  <meta property="og:title" content="${escapeHtml(title)}">
+  <meta property="og:description" content="${escapeHtml(description)}">
+  <meta property="og:url" content="${canonical}">
+  <meta property="og:image" content="https://ranuk.dev/assets/og-preview.png">
+  <meta name="twitter:card" content="summary_large_image">
+  ${indexable ? ld : ""}`;
+}
+
+function sitemapXml() {
+  const urls = [portalUrl("es"), portalUrl("en"), portalUrl("it"), `${SITE}/sample`,
+    `${SITE}/legal?lang=es`, `${SITE}/legal?lang=en`, `${SITE}/legal?lang=it`];
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n`
+    + urls.map((u) => `  <url><loc>${u.replace(/&/g, "&amp;")}</loc></url>`).join("\n") + "\n</urlset>\n";
+}
+
 function renderInteractivePortal({ auditData = null, lang = "es", currency = "eur", email = "" } = {}) {
   const l = normLang(lang);
   const t = I18N[l];
@@ -1033,6 +1080,7 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
   <meta charset="utf-8">
   <title>${auditData ? `${escapeHtml(auditData.domain)} (${auditData.score}/100) — ` : ""}${t.heroTitle}</title>
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  ${seoHead({ l, title: t.heroTitle, description: t.heroSub, indexable: !auditData })}
   <style>
     * { box-sizing: border-box; }
     body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; background: #090f1d; color: #f8fafc; margin: 0; padding: 0; line-height: 1.55; }
@@ -1389,8 +1437,14 @@ export default {
       }
 
       if (path === "/robots.txt") {
-        return new Response("User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /checkout\nDisallow: /success\nDisallow: /agency\n", {
+        return new Response("User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /checkout\nDisallow: /success\nDisallow: /agency\n\nSitemap: https://audit.ranuk.dev/sitemap.xml\n", {
           headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" },
+        });
+      }
+
+      if (path === "/sitemap.xml") {
+        return new Response(sitemapXml(), {
+          headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=86400" },
         });
       }
 
