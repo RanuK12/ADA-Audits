@@ -2,9 +2,11 @@
 // Routes:
 //   GET  /                 -> Interactive Live WCAG 2.1 AA / EAA Scanner (free preview of first 2 real barriers + $9 / $29/mo / $199 paywall)
 //   GET  /sample           -> Full unlocked sample report (zero-friction trust proof)
-//   GET  /checkout         -> Stripe Checkout Session creator (tier=report9 | agency29 | fix199)
-//   GET  /success          -> Verified post-payment full printable PDF report (+ optional ?agency= white-label)
-//   POST /api/webhook      -> Stripe HMAC webhook + instant Gmail OAuth report delivery
+//   GET  /checkout         -> Order confirmation page (never creates a Stripe session: mail scanners/crawlers GET links)
+//   POST /checkout         -> Stripe Checkout Session creator (tier=report9 | agency29 | fix199), expires in 2h
+//   GET  /success          -> Verified post-payment report (payment) or agency console (subscription)
+//   GET/POST /agency       -> White-label agency console, 20 reports/month quota in subscription metadata
+//   POST /api/webhook      -> Stripe HMAC webhook, filtered to audit products, Gmail delivery + seller notice
 //   GET  /legal | /terms   -> Trilingual SLA, EU VAT/US IRS invoicing & 100% refund warranty
 //   GET/POST /mcp          -> Model Context Protocol + x402 endpoint
 //   GET  /enterprise       -> Enterprise Ranukita OS & Managed MCP portal
@@ -128,10 +130,30 @@ const TIERS = {
   },
 };
 
-async function createCheckoutSession(env, { domain, email, lang = "es", currency = "usd", tier = "report9", agency = "", successUrl, cancelUrl }) {
+// Checkout abierto 2 h: si no se paga, Stripe emite checkout.session.expired y
+// rk_stripe_recovery.py (Mac) manda 1 solo recordatorio respetando suppression/bajas.
+const CHECKOUT_TTL_SECONDS = 2 * 60 * 60;
+const AGENCY_MONTHLY_QUOTA = 20;
+const CHECKOUT_SOURCES = new Set(["portal", "home", "email", "interstitial", "report", "mcp", "agency"]);
+
+function isValidDomain(d) {
+  const s = String(d || "");
+  if (s.length < 4 || s.length > 253) return false;
+  if (!/^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(s)) return false;
+  const tld = s.split(".").pop();
+  return /^[a-z]{2,24}$/.test(tld) && !s.split(".").some((p) => !p || p.startsWith("-") || p.endsWith("-"));
+}
+
+function isValidEmail(e) {
+  return /^[^\s@<>"',;]+@[a-z0-9-]+(\.[a-z0-9-]+)+$/i.test(String(e || "")) && String(e).length <= 254;
+}
+
+async function createCheckoutSession(env, { domain, email, lang = "es", currency = "usd", tier = "report9", agency = "", src = "", successUrl, cancelUrl, nowSeconds }) {
   const l = normLang(lang);
   const isEur = currency.toLowerCase() === "eur";
-  const cfg = TIERS[tier] || TIERS.report9;
+  if (!TIERS[tier]) throw new Error(`unknown tier: ${tier}`);
+  if (!isValidDomain(domain)) throw new Error(`invalid domain: ${domain}`);
+  const cfg = TIERS[tier];
   const amount = isEur ? cfg.eur : cfg.usd;
 
   const priceData = {
@@ -152,9 +174,11 @@ async function createCheckoutSession(env, { domain, email, lang = "es", currency
     tier,
     lang: l,
     empleado: "auditor_ada",
+    src: CHECKOUT_SOURCES.has(src) ? src : "unknown",
   };
   if (agency) metadata.agency = agency.slice(0, 80);
 
+  const now = Number.isFinite(nowSeconds) ? nowSeconds : Math.floor(Date.now() / 1000);
   const body = {
     mode: cfg.mode,
     client_reference_id: domain.slice(0, 100),
@@ -163,6 +187,7 @@ async function createCheckoutSession(env, { domain, email, lang = "es", currency
     allow_promotion_codes: "true",
     line_items: [{ quantity: 1, price_data: priceData }],
     metadata,
+    expires_at: now + CHECKOUT_TTL_SECONDS,
   };
 
   if (cfg.mode === "payment") {
@@ -170,11 +195,13 @@ async function createCheckoutSession(env, { domain, email, lang = "es", currency
       description: `Ranuk IT Solutions — ${cfg.planSlug} (${domain})`,
       metadata,
     };
+    // La página promete "factura fiscal automática vía Stripe".
+    body.invoice_creation = { enabled: "true", invoice_data: { metadata } };
   } else {
     body.subscription_data = { metadata };
   }
 
-  if (email && email.includes("@") && !email.includes(" ")) {
+  if (isValidEmail(email)) {
     body.customer_email = email;
   }
 
@@ -183,6 +210,86 @@ async function createCheckoutSession(env, { domain, email, lang = "es", currency
 
 function retrieveCheckoutSession(env, sessionId) {
   return stripeCall(env, `/checkout/sessions/${encodeURIComponent(sessionId)}`, { method: "GET" });
+}
+
+function isSessionPaid(session) {
+  if (!session) return false;
+  return session.status === "complete" && (session.payment_status === "paid" || session.payment_status === "no_payment_required");
+}
+
+const AUDIT_PLAN_SLUGS = new Set(Object.values(TIERS).map((c) => c.planSlug));
+
+// El endpoint recibe TODOS los eventos de la cuenta (FlightAlert, reveal, nameday...).
+// Solo cumplimos sesiones de audit.ranuk.dev ya pagadas.
+function fulfillmentJob(event) {
+  if (!event || !event.data || !event.data.object) return null;
+  if (event.type !== "checkout.session.completed" && event.type !== "checkout.session.async_payment_succeeded") return null;
+  const s = event.data.object;
+  const md = s.metadata || {};
+  if (!AUDIT_PLAN_SLUGS.has(md.product) && !TIERS[md.tier]) return null;
+  if (!isSessionPaid(s)) return null;
+  const domain = sanitizeDomain(s.client_reference_id || md.domain || "");
+  if (!isValidDomain(domain)) return null;
+  return {
+    sessionId: s.id,
+    tier: TIERS[md.tier] ? md.tier : "report9",
+    domain,
+    lang: normLang(md.lang || "es"),
+    agency: md.agency || "",
+    email: (s.customer_details && s.customer_details.email) || s.customer_email || "",
+    amount: s.amount_total,
+    currency: s.currency,
+    livemode: Boolean(s.livemode),
+  };
+}
+
+async function runFulfillment(env, job, origin) {
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const doneKey = new Request(`${origin}/__fulfilled/${encodeURIComponent(job.sessionId)}`);
+  if (cache && (await cache.match(doneKey))) return { skipped: "duplicate" };
+  const base = env.SITE_URL || origin;
+  const accessUrl = job.tier === "agency29" ? `${base}/agency?session_id=${job.sessionId}` : `${base}/success?session_id=${job.sessionId}`;
+  const errors = [];
+  try {
+    if (isValidEmail(job.email)) {
+      if (job.tier === "report9") {
+        const auditData = await runWebAudit(job.domain, job.lang);
+        const reportHtml = renderReportHtml(auditData, { forEmail: true, agencyName: job.agency })
+          + `<p style="font-family:sans-serif;font-size:13px;color:#475569;text-align:center;">Acceso permanente al reporte: <a href="${accessUrl}">${accessUrl}</a></p>`;
+        await sendAuditEmail(env, { toEmail: job.email, domain: job.domain, reportHtml });
+      } else {
+        const t = I18N[job.lang];
+        const intro = job.tier === "agency29" ? t.agencyTitle : (TIERS.fix199.name[job.lang] || TIERS.fix199.name.es);
+        const next = job.tier === "agency29"
+          ? `<p><a href="${accessUrl}" style="font-weight:700;">${accessUrl}</a></p><p>${t.agencyLinkNote}</p>`
+          : `<p>Emilio Ranucoli te escribe en menos de 24 h para coordinar el acceso a ${escapeHtml(job.domain)}. Reporte de partida: <a href="${base}/?domain=${encodeURIComponent(job.domain)}">${base}/?domain=${escapeHtml(job.domain)}</a></p>`;
+        await sendAuditEmail(env, {
+          toEmail: job.email,
+          domain: job.domain,
+          subjectOverride: `Ranuk IT Solutions — ${intro} (${job.domain})`,
+          reportHtml: `<div style="font-family:sans-serif;font-size:15px;line-height:1.6;color:#0f172a;max-width:560px;"><h2>${escapeHtml(intro)}</h2>${next}<p>— Emilio Ranucoli · Ranuk IT Solutions · emilio@ranuk.dev</p></div>`,
+        });
+      }
+    } else {
+      errors.push("comprador sin email válido");
+    }
+  } catch (err) {
+    errors.push(String(err && err.message ? err.message : err));
+  }
+  try {
+    await sendAuditEmail(env, {
+      toEmail: env.SELLER_EMAIL || "emilio@ranuk.dev",
+      domain: job.domain,
+      subjectOverride: `${errors.length ? "⚠️ [VENTA SIN ENTREGAR]" : "💰 [VENTA]"} ${job.tier} ${job.domain} ${(job.amount / 100).toFixed(2)} ${String(job.currency || "").toUpperCase()}`,
+      reportHtml: `<ul><li><b>Plan:</b> ${escapeHtml(job.tier)}</li><li><b>Dominio:</b> ${escapeHtml(job.domain)}</li><li><b>Cliente:</b> ${escapeHtml(job.email || "")}</li><li><b>Session:</b> ${escapeHtml(job.sessionId)}</li><li><b>Acceso:</b> ${escapeHtml(accessUrl)}</li>${errors.length ? `<li><b>Error de entrega:</b> ${escapeHtml(errors.join(" · "))}</li>` : ""}</ul>`,
+    });
+  } catch (err) {
+    console.error("seller notify failed", err);
+  }
+  if (cache && !errors.length) {
+    await cache.put(doneKey, new Response("1", { headers: { "Cache-Control": "public, max-age=604800" } }));
+  }
+  return { delivered: !errors.length, errors };
 }
 
 function hexToBytes(hex) {
@@ -659,7 +766,7 @@ function renderReportHtml(data, { forEmail = false, agencyName = "", isSample = 
         <div style="font-size:12px;color:#38bdf8;font-weight:700;text-transform:uppercase;">¿Prefieres que nuestro equipo implemente los cambios por ti?</div>
         <div style="font-size:15px;font-weight:600;margin-top:4px;">Entregamos el Pull Request o aplicamos las correcciones directo en WordPress / Shopify en 48h con garantía 100%.</div>
       </div>
-      <a href="/checkout?domain=${encodeURIComponent(data.domain)}&tier=fix199" style="background:#10b981;color:#052e16;font-weight:800;text-decoration:none;padding:12px 20px;border-radius:8px;font-size:14px;">Solicitar Implementación 48h →</a>
+      <a href="https://audit.ranuk.dev/checkout?domain=${encodeURIComponent(data.domain)}&tier=fix199&src=report" style="background:#10b981;color:#052e16;font-weight:800;text-decoration:none;padding:12px 20px;border-radius:8px;font-size:14px;">Solicitar Implementación 48h →</a>
     </div>` : ""}
 
     <div style="border-top:1px solid #e2e8f0;margin-top:32px;padding-top:18px;display:flex;justify-content:space-between;align-items:center;font-size:12.5px;color:#64748b;flex-wrap:wrap;gap:8px;">
@@ -697,6 +804,29 @@ const I18N = {
     t3Bullets: ["Ingeniero senior asignado hoy mismo", "Parche directo en WordPress, Shopify o GitHub PR", "Optimización de scripts móviles incluida", "Garantía de score ≥ 92 o reembolso 100%"],
     t3Cta: (p) => `Encargar Implementación (${p}) →`,
     trustLine: "🔒 Pago cifrado con Stripe · Factura UE/EE.UU. inmediata · Garantía de devolución 100% (7 días) · Ingeniería por Emilio Ranucoli (ranuk.dev)",
+    oneTime: "pago único",
+    perMonth: "/ mes",
+    turnkey: "llave en mano",
+    scoreLabel: "Score WCAG / EAA",
+    barriersLabel: "Barreras reales",
+    legalLink: "SLA, factura y garantía 100%",
+    unlockHeadlineAll: (dom) => `Recibe el dossier completo de ${dom}: parches HTML/CSS exactos, checklist de verificación y reporte imprimible`,
+    noBarriers: "✓ Excelente: no detectamos barreras críticas en la portada. No te vamos a vender nada que no necesites.",
+    scanFirst: "Primero analiza tu web (gratis) ↑",
+    confirmTitle: "Confirmar pedido",
+    confirmFor: "Para el dominio",
+    confirmBtn: (p) => `Pagar ${p} de forma segura con Stripe →`,
+    confirmNote: "Apple Pay, Google Pay o tarjeta. Entrega inmediata en pantalla y por email. Devolución 100% en 7 días.",
+    confirmBack: "← Volver al diagnóstico gratuito",
+    badDomain: "Ese dominio no parece válido. Escríbelo como ejemplo.com",
+    agencyTitle: "Consola de agencia · marca blanca",
+    agencyUsed: (u, q) => `Usados este mes: ${u} de ${q}`,
+    agencyDomain: "Dominio del cliente",
+    agencyName: "Nombre de tu agencia (aparece en el reporte)",
+    agencyBtn: "Generar reporte marca blanca →",
+    agencyInactive: "Esta suscripción no está activa. Si crees que es un error, escribe a emilio@ranuk.dev.",
+    agencyQuota: "Llegaste al tope de reportes de este mes. Se renueva con tu próxima factura.",
+    agencyLinkNote: "Guarda este enlace: es tu acceso privado a la consola de agencia.",
   },
   en: {
     badge: "RANUK IT SOLUTIONS · ADA TITLE III & EU EAA WCAG 2.1 AA",
@@ -723,6 +853,29 @@ const I18N = {
     t3Bullets: ["Dedicated senior engineer assigned today", "GitHub PR or direct Shopify/WordPress patch", "Mobile script & CWV cleanup included", "100% Score ≥ 92 or full refund warranty"],
     t3Cta: (p) => `Order Turnkey Fix (${p}) →`,
     trustLine: "🔒 256-bit Stripe Checkout · Instant US/EU Tax Invoice · 7-Day 100% Money-Back Guarantee · Built by Emilio Ranucoli (ranuk.dev)",
+    oneTime: "one-time",
+    perMonth: "/ month",
+    turnkey: "done for you",
+    scoreLabel: "WCAG / EAA score",
+    barriersLabel: "Real barriers",
+    legalLink: "SLA, invoice & 100% guarantee",
+    unlockHeadlineAll: (dom) => `Get the full dossier for ${dom}: exact HTML/CSS patches, verification checklist and printable report`,
+    noBarriers: "✓ Great: we found no critical barriers on the home page. We won't sell you something you don't need.",
+    scanFirst: "Scan your site first (free) ↑",
+    confirmTitle: "Confirm your order",
+    confirmFor: "For domain",
+    confirmBtn: (p) => `Pay ${p} securely with Stripe →`,
+    confirmNote: "Apple Pay, Google Pay or card. Instant delivery on screen and by email. 7-day 100% refund.",
+    confirmBack: "← Back to the free diagnosis",
+    badDomain: "That domain doesn't look valid. Type it like example.com",
+    agencyTitle: "Agency console · white label",
+    agencyUsed: (u, q) => `Used this month: ${u} of ${q}`,
+    agencyDomain: "Client domain",
+    agencyName: "Your agency name (shown on the report)",
+    agencyBtn: "Generate white-label report →",
+    agencyInactive: "This subscription is not active. If you think this is a mistake, write to emilio@ranuk.dev.",
+    agencyQuota: "You reached this month's report limit. It resets with your next invoice.",
+    agencyLinkNote: "Bookmark this link: it is your private access to the agency console.",
   },
   it: {
     badge: "RANUK IT SOLUTIONS · CONFORMITÀ EAA 2025 / AGID WCAG 2.1 AA",
@@ -749,6 +902,29 @@ const I18N = {
     t3Bullets: ["Ingegnere senior assegnato subito", "Patch diretta su WordPress, Shopify o GitHub PR", "Ottimizzazione velocità mobile inclusa", "Garanzia punteggio ≥ 92 o rimborso 100%"],
     t3Cta: (p) => `Richiedi Intervento (${p}) →`,
     trustLine: "🔒 Pagamento sicuro Stripe · Fattura valida ai fini IVA · Garanzia Soddisfatti o Rimborsati 100% · Emilio Ranucoli (ranuk.dev)",
+    oneTime: "pagamento unico",
+    perMonth: "/ mese",
+    turnkey: "chiavi in mano",
+    scoreLabel: "Punteggio WCAG / EAA",
+    barriersLabel: "Barriere reali",
+    legalLink: "SLA, fattura e garanzia 100%",
+    unlockHeadlineAll: (dom) => `Ricevi il dossier completo di ${dom}: patch HTML/CSS esatte, checklist di verifica e report stampabile`,
+    noBarriers: "✓ Ottimo: nessuna barriera critica in home page. Non ti vendiamo nulla di cui non hai bisogno.",
+    scanFirst: "Prima analizza il tuo sito (gratis) ↑",
+    confirmTitle: "Conferma l'ordine",
+    confirmFor: "Per il dominio",
+    confirmBtn: (p) => `Paga ${p} in sicurezza con Stripe →`,
+    confirmNote: "Apple Pay, Google Pay o carta. Consegna immediata a schermo e via email. Rimborso 100% entro 7 giorni.",
+    confirmBack: "← Torna alla diagnosi gratuita",
+    badDomain: "Il dominio non sembra valido. Scrivilo come esempio.it",
+    agencyTitle: "Console agenzia · white label",
+    agencyUsed: (u, q) => `Usati questo mese: ${u} su ${q}`,
+    agencyDomain: "Dominio del cliente",
+    agencyName: "Nome della tua agenzia (appare nel report)",
+    agencyBtn: "Genera report white label →",
+    agencyInactive: "Questo abbonamento non è attivo. Se pensi sia un errore, scrivi a emilio@ranuk.dev.",
+    agencyQuota: "Hai raggiunto il limite di report del mese. Si rinnova con la prossima fattura.",
+    agencyLinkNote: "Salva questo link: è il tuo accesso privato alla console agenzia.",
   },
 };
 
@@ -760,7 +936,21 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
   const p29 = isEur ? "29 €" : "$29 USD";
   const p199 = isEur ? "190 €" : "$199 USD";
   const domVal = auditData ? auditData.domain : "";
-  const qBase = (tier) => `/checkout?domain=${encodeURIComponent(domVal || "tu-dominio.com")}&tier=${tier}&lang=${l}&currency=${currency}${email ? `&email=${encodeURIComponent(email)}` : ""}`;
+  // Los CTA son POST: un GET (escáneres de correo, previews, crawlers) nunca crea sesiones de Stripe.
+  const qBase = (tier, label, style) => {
+    if (!domVal || !isValidDomain(domVal)) {
+      return `<a class="cta-btn" style="${style}" href="#domain-input">${escapeHtml(t.scanFirst)}</a>`;
+    }
+    return `<form method="POST" action="/checkout" style="margin:0;">
+        <input type="hidden" name="domain" value="${escapeHtml(domVal)}">
+        <input type="hidden" name="tier" value="${tier}">
+        <input type="hidden" name="lang" value="${l}">
+        <input type="hidden" name="currency" value="${escapeHtml(currency)}">
+        <input type="hidden" name="src" value="portal">
+        ${isValidEmail(email) ? `<input type="hidden" name="email" value="${escapeHtml(email)}">` : ""}
+        <button type="submit" class="cta-btn" style="${style}">${label}</button>
+      </form>`;
+  };
 
   let diagnosticSection = "";
   if (auditData) {
@@ -769,7 +959,10 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
     const findings = auditData.findings || [];
     const freeFindings = findings.slice(0, 2);
     const lockedFindings = findings.slice(2);
-    const remainingCount = Math.max(lockedFindings.length, 1);
+    const remainingCount = lockedFindings.length;
+    const headline = remainingCount > 0
+      ? t.unlockHeadline(remainingCount, escapeHtml(auditData.domain))
+      : t.unlockHeadlineAll(escapeHtml(auditData.domain));
 
     const freeCards = freeFindings.map((f, i) => `
       <div style="background:#0f172a;border:1px solid #334155;border-left:4px solid ${f.severity === "Critical" ? "#ef4444" : "#f97316"};border-radius:12px;padding:20px;margin-bottom:14px;">
@@ -810,23 +1003,23 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
           <div style="display:flex;align-items:center;gap:18px;background:#0f172a;padding:14px 22px;border-radius:12px;border:1px solid #334155;">
             <div>
               <div style="font-size:36px;font-weight:900;color:${scColor};line-height:1;">${sc}<span style="font-size:16px;color:#64748b;">/100</span></div>
-              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">Score WCAG / EAA</div>
+              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">${t.scoreLabel}</div>
             </div>
             <div style="border-left:1px solid #334155;padding-left:18px;">
               <div style="font-size:26px;font-weight:800;color:#f87171;line-height:1;">${findings.length}</div>
-              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">Barreras Reales</div>
+              <div style="font-size:12px;color:#cbd5e1;margin-top:4px;">${t.barriersLabel}</div>
             </div>
           </div>
         </div>
 
         <div style="margin-top:22px;">
-          ${freeCards || '<div style="padding:16px;background:#064e3b;color:#a7f3d0;border-radius:10px;font-weight:600;">✓ Excelente: no detectamos barreras críticas en la portada inicial.</div>'}
+          ${freeCards || `<div style="padding:16px;background:#064e3b;color:#a7f3d0;border-radius:10px;font-weight:600;">${t.noBarriers}</div>`}
           ${lockedCards}
         </div>
 
         ${findings.length > 0 ? `
         <div style="margin-top:26px;background:linear-gradient(145deg,#0f172a,#172554);border:1px solid #3b82f6;border-radius:14px;padding:26px;">
-          <h3 style="margin:0 0 8px 0;font-size:21px;color:#ffffff;">${t.unlockHeadline(remainingCount, escapeHtml(auditData.domain))}</h3>
+          <h3 style="margin:0 0 8px 0;font-size:21px;color:#ffffff;">${headline}</h3>
           <p style="margin:0 0 22px 0;color:#bfdbfe;font-size:14.5px;">${t.unlockSub}</p>
           ${renderPricingGrid(t, p9, p29, p199, qBase)}
         </div>` : ""}
@@ -859,7 +1052,8 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
     .pricing-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; }
     .p-card { background: #0f172a; border: 1px solid #334155; border-radius: 14px; padding: 24px; display: flex; flex-direction: column; justify-content: space-between; text-align: left; }
     .p-card.featured { border: 2px solid #38bdf8; box-shadow: 0 10px 30px rgba(56,189,248,0.15); }
-    .cta-btn { display: block; text-align: center; padding: 13px 16px; border-radius: 9px; font-weight: 800; font-size: 14.5px; text-decoration: none; margin-top: 18px; }
+    .cta-btn { display: block; width: 100%; text-align: center; padding: 14px 16px; min-height: 48px; border: 0; border-radius: 9px; font: inherit; font-weight: 800; font-size: 14.5px; text-decoration: none; margin-top: 18px; cursor: pointer; }
+    @media (max-width: 480px) { .container { padding: 20px 16px 48px; } .search-box input { min-width: 0; width: 100%; } .search-box button { width: 100%; } .pricing-grid { grid-template-columns: 1fr; } }
   </style>
 </head>
 <body>
@@ -888,7 +1082,7 @@ function renderInteractivePortal({ auditData = null, lang = "es", currency = "eu
         </form>
         <div style="font-size:13px;color:#94a3b8;">
           📄 <a href="/sample" style="color:#38bdf8;font-weight:600;text-decoration:none;">${t.sampleLink}</a> &nbsp;·&nbsp;
-          ⚖️ <a href="/legal?lang=${l}" style="color:#94a3b8;text-decoration:underline;">SLA, Factura Fiscal y Garantía 100%</a>
+          ⚖️ <a href="/legal?lang=${l}" style="color:#94a3b8;text-decoration:underline;">${t.legalLink}</a>
         </div>
       </div>
 
@@ -921,38 +1115,154 @@ function renderPricingGrid(t, p9, p29, p199, qBase) {
       <div>
         <div style="font-size:11px;font-weight:800;color:#38bdf8;letter-spacing:0.6px;">${t.t1Tag}</div>
         <h4 style="margin:6px 0;font-size:19px;color:#ffffff;">${t.t1Title}</h4>
-        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p9} <span style="font-size:13px;color:#94a3b8;font-weight:500;">pago único</span></div>
+        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p9} <span style="font-size:13px;color:#94a3b8;font-weight:500;">${t.oneTime}</span></div>
         <ul style="padding-left:18px;margin:12px 0 0;color:#cbd5e1;font-size:13.5px;line-height:1.65;">
           ${t.t1Bullets.map((b) => `<li>${b}</li>`).join("")}
         </ul>
       </div>
-      <a class="cta-btn" style="background:#38bdf8;color:#082f49;" href="${qBase("report9")}">${t.t1Cta(p9)}</a>
+      ${qBase("report9", t.t1Cta(p9), "background:#38bdf8;color:#082f49;")}
     </div>
 
     <div class="p-card" style="border-color:#10b981;">
       <div>
         <div style="font-size:11px;font-weight:800;color:#34d399;letter-spacing:0.6px;">${t.t2Tag}</div>
         <h4 style="margin:6px 0;font-size:19px;color:#ffffff;">${t.t2Title}</h4>
-        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p29} <span style="font-size:13px;color:#94a3b8;font-weight:500;">/ mes</span></div>
+        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p29} <span style="font-size:13px;color:#94a3b8;font-weight:500;">${t.perMonth}</span></div>
         <ul style="padding-left:18px;margin:12px 0 0;color:#cbd5e1;font-size:13.5px;line-height:1.65;">
           ${t.t2Bullets.map((b) => `<li>${b}</li>`).join("")}
         </ul>
       </div>
-      <a class="cta-btn" style="background:#10b981;color:#052e16;" href="${qBase("agency29")}">${t.t2Cta(p29)}</a>
+      ${qBase("agency29", t.t2Cta(p29), "background:#10b981;color:#052e16;")}
     </div>
 
     <div class="p-card">
       <div>
         <div style="font-size:11px;font-weight:800;color:#a78bfa;letter-spacing:0.6px;">${t.t3Tag}</div>
         <h4 style="margin:6px 0;font-size:19px;color:#ffffff;">${t.t3Title}</h4>
-        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p199} <span style="font-size:13px;color:#94a3b8;font-weight:500;">llave en mano</span></div>
+        <div style="font-size:32px;font-weight:900;color:#ffffff;margin:8px 0;">${p199} <span style="font-size:13px;color:#94a3b8;font-weight:500;">${t.turnkey}</span></div>
         <ul style="padding-left:18px;margin:12px 0 0;color:#cbd5e1;font-size:13.5px;line-height:1.65;">
           ${t.t3Bullets.map((b) => `<li>${b}</li>`).join("")}
         </ul>
       </div>
-      <a class="cta-btn" style="background:#334155;color:#ffffff;" href="${qBase("fix199")}">${t.t3Cta(p199)}</a>
+      ${qBase("fix199", t.t3Cta(p199), "background:#334155;color:#ffffff;")}
     </div>
   </div>`;
+}
+
+function shellPage({ lang = "es", title = "", body = "" }) {
+  return `<!DOCTYPE html>
+<html lang="${lang}">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <title>${escapeHtml(title)} · Ranuk IT Solutions</title>
+  <style>
+    * { box-sizing: border-box; }
+    body { font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Roboto, sans-serif; background: #090f1d; color: #f8fafc; margin: 0; line-height: 1.55; }
+    .wrap { max-width: 560px; margin: 0 auto; padding: 32px 16px 56px; }
+    .card { background: #1e293b; border: 1px solid #334155; border-radius: 16px; padding: 24px; }
+    .muted { color: #94a3b8; font-size: 14px; }
+    .btn { display: block; width: 100%; min-height: 50px; border: 0; border-radius: 10px; background: #38bdf8; color: #082f49; font: inherit; font-weight: 800; font-size: 16px; cursor: pointer; padding: 14px; margin-top: 18px; text-align: center; text-decoration: none; }
+    input[type=text] { width: 100%; padding: 14px; border-radius: 10px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 16px; margin-top: 6px; }
+    label { display: block; margin-top: 14px; font-size: 14px; color: #cbd5e1; font-weight: 600; }
+    a { color: #38bdf8; }
+    .err { background: #450a0a; border: 1px solid #b91c1c; color: #fecaca; padding: 12px; border-radius: 10px; margin-bottom: 14px; }
+  </style>
+</head>
+<body><main class="wrap">${body}</main></body>
+</html>`;
+}
+
+function priceLabel(tier, currency, t) {
+  const cfg = TIERS[tier];
+  const isEur = currency === "eur";
+  const cents = isEur ? cfg.eur : cfg.usd;
+  const amount = Number.isInteger(cents / 100) ? String(cents / 100) : (cents / 100).toFixed(2);
+  const base = isEur ? `${amount} €` : `$${amount} USD`;
+  return cfg.mode === "subscription" ? `${base} ${t.perMonth}` : base;
+}
+
+// GET /checkout: los enlaces viejos de los emails llegan acá. Muestra el pedido y
+// un botón POST; nunca crea una sesión de Stripe por sí solo.
+function renderCheckoutConfirm({ domain, tier, lang, currency, email, src, error = "" }) {
+  const l = normLang(lang);
+  const t = I18N[l];
+  const cfg = TIERS[tier] || TIERS.report9;
+  const realTier = TIERS[tier] ? tier : "report9";
+  const valid = isValidDomain(domain);
+  const p = priceLabel(realTier, currency, t);
+  const body = `
+    <a href="/?${valid ? `domain=${encodeURIComponent(domain)}&` : ""}lang=${l}&currency=${currency}" class="muted" style="text-decoration:none;">${t.confirmBack}</a>
+    <h1 style="font-size:24px;margin:14px 0;">${t.confirmTitle}</h1>
+    <div class="card">
+      ${error ? `<div class="err">${escapeHtml(error)}</div>` : ""}
+      <div style="font-weight:800;font-size:17px;">${escapeHtml(cfg.name[l] || cfg.name.es)}</div>
+      <div style="font-size:30px;font-weight:900;margin:8px 0;">${escapeHtml(p)}</div>
+      <form method="POST" action="/checkout">
+        <input type="hidden" name="tier" value="${realTier}">
+        <input type="hidden" name="lang" value="${l}">
+        <input type="hidden" name="currency" value="${escapeHtml(currency)}">
+        <input type="hidden" name="src" value="${escapeHtml(CHECKOUT_SOURCES.has(src) ? src : "interstitial")}">
+        ${isValidEmail(email) ? `<input type="hidden" name="email" value="${escapeHtml(email)}">` : ""}
+        <label for="dom">${t.confirmFor}</label>
+        <input id="dom" type="text" name="domain" value="${escapeHtml(valid ? domain : "")}" placeholder="${escapeHtml(t.inputPlaceholder)}" required inputmode="url" autocomplete="url">
+        <button class="btn" type="submit">${escapeHtml(t.confirmBtn(p))}</button>
+      </form>
+      <p class="muted" style="margin:14px 0 0;">${t.confirmNote}</p>
+    </div>
+    <p class="muted" style="text-align:center;margin-top:18px;"><a href="/sample">${t.sampleLink}</a> · <a href="/legal?lang=${l}">${t.legalLink}</a></p>`;
+  return shellPage({ lang: l, title: t.confirmTitle, body });
+}
+
+function renderAgencyConsole({ sessionId, lang, used, quota, error = "", active = true }) {
+  const l = normLang(lang);
+  const t = I18N[l];
+  const body = `
+    <h1 style="font-size:24px;margin:0 0 14px;">${t.agencyTitle}</h1>
+    <div class="card">
+      ${error ? `<div class="err">${escapeHtml(error)}</div>` : ""}
+      ${active ? `
+      <div class="muted">${escapeHtml(t.agencyUsed(used, quota))}</div>
+      <form method="POST" action="/agency">
+        <input type="hidden" name="session_id" value="${escapeHtml(sessionId)}">
+        <input type="hidden" name="lang" value="${l}">
+        <label for="adom">${t.agencyDomain}</label>
+        <input id="adom" type="text" name="domain" placeholder="${escapeHtml(t.inputPlaceholder)}" required inputmode="url">
+        <label for="aname">${t.agencyName}</label>
+        <input id="aname" type="text" name="agency" maxlength="80">
+        <button class="btn" type="submit"${used >= quota ? " disabled" : ""}>${t.agencyBtn}</button>
+      </form>
+      <p class="muted" style="margin:14px 0 0;">${t.agencyLinkNote}</p>` : `<p>${t.agencyInactive}</p>`}
+    </div>`;
+  return shellPage({ lang: l, title: t.agencyTitle, body });
+}
+
+// Suscripción de agencia: el session_id de Checkout es la llave. Se verifica contra
+// Stripe en cada uso (suscripción active/trialing) y el cupo mensual vive en la
+// metadata de la suscripción (rk_used_YYYYMM), así no hace falta KV.
+async function loadAgencySubscription(env, sessionId) {
+  if (!/^cs_(live|test)_[A-Za-z0-9]+$/.test(sessionId)) return { ok: false };
+  const session = await retrieveCheckoutSession(env, sessionId);
+  if (!session || session.mode !== "subscription" || !session.subscription) return { ok: false };
+  if (!isSessionPaid(session)) return { ok: true, active: false, session, used: 0, lang: session.metadata?.lang || "es" };
+  let sub;
+  try {
+    sub = await stripeCall(env, `/subscriptions/${encodeURIComponent(session.subscription)}`, { method: "GET" });
+  } catch (err) {
+    // La clave restringida puede no tener subscription_read: se da acceso por un ciclo
+    // (35 días desde el pago) sin cupo forzado, en vez de dejar sin servicio a quien pagó.
+    if (err && err.status === 403) {
+      const withinCycle = Date.now() / 1000 - Number(session.created || 0) < 35 * 86400;
+      return { ok: true, active: withinCycle, degraded: true, session, used: 0, lang: session.metadata?.lang || "es" };
+    }
+    throw err;
+  }
+  const active = sub && (sub.status === "active" || sub.status === "trialing");
+  const month = new Date().toISOString().slice(0, 7).replace("-", "");
+  const usedKey = `rk_used_${month}`;
+  const used = Number.parseInt((sub.metadata || {})[usedKey] || "0", 10) || 0;
+  return { ok: true, active, session, sub, usedKey, used, lang: session.metadata?.lang || "es" };
 }
 
 function renderLegalHtml(rawLang = "es") {
@@ -1079,7 +1389,7 @@ export default {
       }
 
       if (path === "/robots.txt") {
-        return new Response("User-agent: *\nDisallow: /mcp\nDisallow: /api/\n", {
+        return new Response("User-agent: *\nDisallow: /mcp\nDisallow: /api/\nDisallow: /checkout\nDisallow: /success\nDisallow: /agency\n", {
           headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=86400" },
         });
       }
@@ -1134,28 +1444,45 @@ export default {
       }
 
       if (path === "/checkout" && request.method === "GET") {
-        const rawDom = (url.searchParams.get("domain") || "").trim();
-        const domain = sanitizeDomain(rawDom) || "sitio-web.com";
-        const email = (url.searchParams.get("email") || "").trim();
         const rawLang = url.searchParams.get("lang") || "";
         const l = normLang(rawLang, acceptLang);
-        const currency = defaultCurrency(url.searchParams.get("currency"), rawLang || l);
-        const tier = (url.searchParams.get("tier") || "report9").trim();
-        const agency = (url.searchParams.get("agency") || "").trim();
+        return new Response(renderCheckoutConfirm({
+          domain: sanitizeDomain(url.searchParams.get("domain") || ""),
+          tier: (url.searchParams.get("tier") || "report9").trim(),
+          lang: l,
+          currency: defaultCurrency(url.searchParams.get("currency"), rawLang || l),
+          email: (url.searchParams.get("email") || "").trim(),
+          src: (url.searchParams.get("src") || "email").trim(),
+        }), { headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
+      }
 
+      if (path === "/checkout" && request.method === "POST") {
+        const form = await request.formData().catch(() => null);
+        const get = (k) => String((form && form.get(k)) || "").trim();
+        const rawLang = get("lang");
+        const l = normLang(rawLang, acceptLang);
+        const currency = defaultCurrency(get("currency"), rawLang || l);
+        const domain = sanitizeDomain(get("domain"));
+        const tier = TIERS[get("tier")] ? get("tier") : "report9";
+        const email = get("email");
+        const src = get("src");
+        if (!isValidDomain(domain)) {
+          return new Response(renderCheckoutConfirm({ domain: "", tier, lang: l, currency, email, src, error: I18N[l].badDomain }), {
+            status: 400,
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store" },
+          });
+        }
         const baseOrigin = env.SITE_URL || url.origin;
-        const successUrl = `${baseOrigin}/success?session_id={CHECKOUT_SESSION_ID}${agency ? `&agency=${encodeURIComponent(agency)}` : ""}`;
-        const cancelUrl = `${baseOrigin}/?domain=${encodeURIComponent(domain)}&lang=${l}&currency=${currency}${email ? `&email=${encodeURIComponent(email)}` : ""}`;
-
         const session = await createCheckoutSession(env, {
           domain,
           email,
           lang: l,
           currency,
           tier,
-          agency,
-          successUrl,
-          cancelUrl,
+          agency: get("agency"),
+          src,
+          successUrl: `${baseOrigin}/success?session_id={CHECKOUT_SESSION_ID}`,
+          cancelUrl: `${baseOrigin}/?domain=${encodeURIComponent(domain)}&lang=${l}&currency=${currency}${isValidEmail(email) ? `&email=${encodeURIComponent(email)}` : ""}`,
         });
         return Response.redirect(session.url, 303);
       }
@@ -1167,45 +1494,14 @@ export default {
         if (!isValid) return new Response("Invalid signature", { status: 400 });
 
         const event = JSON.parse(payloadText);
-        if (event.type === "checkout.session.completed") {
-          const session = event.data.object;
-          if (session.payment_status === "paid" || session.mode === "subscription") {
-            const domain = sanitizeDomain(session.client_reference_id || session.metadata?.domain || "tu-sitio.com");
-            const customerEmail = session.customer_details?.email || session.customer_email;
-            const tier = session.metadata?.tier || "report9";
-            const lang = session.metadata?.lang || "es";
-            const agency = session.metadata?.agency || "";
-
-            ctx.waitUntil(
-              (async () => {
-                try {
-                  if (customerEmail && domain) {
-                    const auditData = await runWebAudit(domain, lang);
-                    const reportHtml = renderReportHtml(auditData, { forEmail: true, agencyName: agency });
-                    await sendAuditEmail(env, { toEmail: customerEmail, domain, reportHtml });
-                  }
-                  if (tier === "fix199" || tier === "agency29") {
-                    await sendAuditEmail(env, {
-                      toEmail: env.SELLER_EMAIL || "emilio@ranuk.dev",
-                      domain,
-                      subjectOverride: `💰 [NUEVA VENTA ${tier.toUpperCase()}] ${domain} (${customerEmail || "sin email"})`,
-                      reportHtml: `<p>Nuevo cobro confirmado en Stripe:</p><ul><li><b>Plan:</b> ${escapeHtml(tier)}</li><li><b>Dominio:</b> ${escapeHtml(domain)}</li><li><b>Cliente:</b> ${escapeHtml(customerEmail || "")}</li><li><b>Session ID:</b> ${escapeHtml(session.id)}</li></ul>`,
-                    });
-                  }
-                } catch (err) {
-                  console.error("Webhook fulfillment error:", err);
-                }
-              })()
-            );
-          }
-        }
-        return new Response(JSON.stringify({ received: true }), { headers: { "Content-Type": "application/json" } });
+        const job = fulfillmentJob(event);
+        if (job) ctx.waitUntil(runFulfillment(env, job, url.origin));
+        return new Response(JSON.stringify({ received: true, fulfil: Boolean(job) }), { headers: { "Content-Type": "application/json" } });
       }
 
       if (path === "/success") {
         const sessionId = (url.searchParams.get("session_id") || "").trim();
-        const agencyParam = (url.searchParams.get("agency") || "").trim();
-        if (!sessionId) {
+        if (!/^cs_(live|test)_[A-Za-z0-9]+$/.test(sessionId)) {
           return Response.redirect(`${url.origin}/`, 302);
         }
         let session = null;
@@ -1214,15 +1510,46 @@ export default {
         } catch (e) {
           return new Response("Sesión de pago no encontrada o inválida.", { status: 403 });
         }
-        if (session.payment_status !== "paid" && session.status !== "complete") {
+        if (!isSessionPaid(session)) {
           return Response.redirect(`${url.origin}/?domain=${encodeURIComponent(session.client_reference_id || "")}`, 302);
         }
-        const domain = sanitizeDomain(session.client_reference_id || session.metadata?.domain || "ejemplo.com");
+        const domain = sanitizeDomain(session.client_reference_id || session.metadata?.domain || "");
         const lang = session.metadata?.lang || "es";
-        const agency = agencyParam || session.metadata?.agency || "";
+        if (session.mode === "subscription") {
+          const agencyState = await loadAgencySubscription(env, sessionId).catch(() => ({ ok: false }));
+          return new Response(renderAgencyConsole({ sessionId, lang, used: agencyState.used || 0, quota: AGENCY_MONTHLY_QUOTA, active: Boolean(agencyState.active) }), {
+            headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" },
+          });
+        }
         const auditData = await runWebAudit(domain, lang);
-        return new Response(renderReportHtml(auditData, { forEmail: false, agencyName: agency }), {
-          headers: { "Content-Type": "text/html; charset=utf-8" },
+        return new Response(renderReportHtml(auditData, { forEmail: false, agencyName: session.metadata?.agency || "" }), {
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" },
+        });
+      }
+
+      if (path === "/agency") {
+        const form = request.method === "POST" ? await request.formData().catch(() => null) : null;
+        const get = (k) => String((form && form.get(k)) || url.searchParams.get(k) || "").trim();
+        const sessionId = get("session_id");
+        const state = await loadAgencySubscription(env, sessionId).catch(() => ({ ok: false }));
+        if (!state.ok) return new Response("Not found", { status: 404 });
+        const lang = normLang(get("lang") || state.lang, acceptLang);
+        const html = (o) => new Response(renderAgencyConsole({ sessionId, lang, used: state.used, quota: AGENCY_MONTHLY_QUOTA, active: state.active, ...o }), {
+          status: o && o.status ? o.status : 200,
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" },
+        });
+        if (request.method !== "POST" || !state.active) return html({});
+        if (state.used >= AGENCY_MONTHLY_QUOTA) return html({ error: I18N[lang].agencyQuota, status: 429 });
+        const domain = sanitizeDomain(get("domain"));
+        if (!isValidDomain(domain)) return html({ error: I18N[lang].badDomain, status: 400 });
+        const agencyName = get("agency").slice(0, 80);
+        // Primero se descuenta el cupo (si la clave tiene permiso de suscripciones).
+        if (!state.degraded) {
+          await stripeCall(env, `/subscriptions/${encodeURIComponent(state.sub.id)}`, { body: { metadata: { [state.usedKey]: String(state.used + 1) } } });
+        }
+        const auditData = await runWebAudit(domain, lang);
+        return new Response(renderReportHtml(auditData, { forEmail: false, agencyName }), {
+          headers: { "Content-Type": "text/html; charset=utf-8", "Cache-Control": "no-store", "X-Robots-Tag": "noindex" },
         });
       }
 
@@ -1264,7 +1591,7 @@ export default {
               id: reqId,
               result: {
                 isError: false,
-                content: [{ type: "text", text: JSON.stringify({ domain: auditData.domain, score: auditData.score, barriers_count: auditData.findings.length, preview: auditData.findings.slice(0, 2), interactive_report_url: `${url.origin}/?domain=${encodeURIComponent(d)}`, unlock_9_usd_checkout: `${url.origin}/checkout?domain=${encodeURIComponent(d)}&tier=report9&currency=usd` }) }],
+                content: [{ type: "text", text: JSON.stringify({ domain: auditData.domain, score: auditData.score, barriers_count: auditData.findings.length, preview: auditData.findings.slice(0, 2), interactive_report_url: `${url.origin}/?domain=${encodeURIComponent(d)}`, unlock_9_usd_checkout: `${url.origin}/checkout?domain=${encodeURIComponent(d)}&tier=report9&currency=usd&src=mcp` }) }],
               },
             }), { headers: corsHeaders });
           }
