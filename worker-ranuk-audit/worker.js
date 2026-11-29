@@ -1442,6 +1442,11 @@ export default {
         });
       }
 
+      // IndexNow (Bing/Yandex/Seznam): la clave es pública por diseño.
+      if (path === "/f7bf22e908380caffdbf131b50865839.txt") {
+        return new Response("f7bf22e908380caffdbf131b50865839", { headers: { "Content-Type": "text/plain; charset=utf-8" } });
+      }
+
       if (path === "/sitemap.xml") {
         return new Response(sitemapXml(), {
           headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=86400" },
