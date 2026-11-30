@@ -105,6 +105,50 @@ button:focus-visible {
 
 ---
 
+## 6. Propósito de los enlaces identificable (2.4.4)
+
+**Criterio:** El propósito de cada enlace debe poder determinarse solo por el texto del enlace, o por el texto del enlace junto con su contexto programático. No uses textos genéricos como "clic aquí", "leer más" o "aquí".
+
+**Ejemplo:**
+
+```html
+<!-- ❌ Incorrecto: texto genérico sin contexto -->
+<a href="/auditorias">Leer más</a>
+<a href="/contacto">Clic aquí</a>
+
+<!-- ✅ Correcto: propósito claro por el texto del enlace -->
+<a href="/auditorias">Leer más sobre nuestras auditorías de accesibilidad</a>
+<a href="/contacto">Contactá a un especialista en accesibilidad</a>
+```
+
+**Verificación:** leé cada enlace de forma aislada. Si no sabés a dónde lleva sin mirar el contexto visual, falla.
+
+---
+
+## 7. Mensajes de estado anunciados (4.1.3)
+
+**Criterio:** Los mensajes de estado (confirmaciones, errores, alertas) deben ser anunciados automáticamente por lectores de pantalla usando `role="status"` o `role="alert"`, sin que el usuario tenga que mover el foco.
+
+**Ejemplo:**
+
+```html
+<!-- ❌ Incorrecto: mensaje visual solo, no anunciado -->
+<div class="toast">Cambios guardados correctamente.</div>
+
+<!-- ✅ Correcto: anunciado por lectores de pantalla -->
+<div role="status" aria-live="polite" class="toast">
+  Cambios guardados correctamente.
+</div>
+<!-- Error crítico: interrumpe -->
+<div role="alert" aria-live="assertive" class="error">
+  No se pudo enviar el formulario. Revisá los campos marcados.
+</div>
+```
+
+**Verificación:** con un lector de pantalla (NVDA, VoiceOver), los mensajes deben leerse solos al aparecer.
+
+---
+
 ## Cómo usar este checklist
 
 1. Revisá cada regla en cada página de la auditoría.
