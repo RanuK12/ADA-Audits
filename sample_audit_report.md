@@ -1,5 +1,5 @@
 # Auditoría de Accesibilidad WCAG: TiendaOnline Demo
-**Fecha:** 2026-10-30
+**Fecha:** 2026-11-30
 **Estado:** Finalizado
 
 ## Resumen Ejecutivo
