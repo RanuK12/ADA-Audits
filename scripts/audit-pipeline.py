@@ -25,7 +25,14 @@ TEMPLATE_HTML = BASE / "templates/pdf-template.html"
 TEMPLATE_CSS = BASE / "templates/pdf-style.css"
 ENTREGABLES = BASE / "entregables"
 
+# Caché de resultados para optimizar auditorías repetidas (evita re-ejecutar axe)
+_AXE_CACHE = {}
+_HTML_TEMPLATE = None
+
+
 def run_axe(url, out_dir):
+    if url in _AXE_CACHE:
+        return _AXE_CACHE[url]
     axe_json = out_dir / "axe-raw.json"
     subprocess.run(["axe", url, "--save", "axe-raw.json",
         "--tags", "wcag2a,wcag2aa,wcag21aa,best-practice", "--timeout", "60"],
@@ -33,7 +40,16 @@ def run_axe(url, out_dir):
     if not axe_json.exists() or axe_json.stat().st_size < 50:
         return {"violations": [], "error": "scan_failed"}
     data = json.loads(axe_json.read_text())
-    return data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+    data = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+    _AXE_CACHE[url] = data
+    return data
+
+
+def _load_template(path):
+    global _HTML_TEMPLATE
+    if _HTML_TEMPLATE is None:
+        _HTML_TEMPLATE = path.read_text()
+    return _HTML_TEMPLATE
 
 def classify(violations):
     b = {"critical": [], "serious": [], "moderate": [], "minor": []}
