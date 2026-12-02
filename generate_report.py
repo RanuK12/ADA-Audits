@@ -4,19 +4,19 @@ import json
 import argparse
 from datetime import datetime
 import os
-from utils.economic_impact import estimate_impact, calculate_economic_impact
+from utils.economic_impact import calculate_economic_impact
+from ada_audits.impact import IMPACT_MAP, DEFAULT_IMPACT
 
 def format_findings(findings, visitors_per_month=1000):
     """Return list of dicts with impact, before_after, cta for each finding."""
-    impact_results = estimate_impact(findings, visitors_per_month)
     formatted = []
     for item in findings:
         code = item.get('code', item['issue'].lower().replace(' ', '_').replace('-', '_'))
-        impact_info = next((impact for impact in impact_results if impact['code'] == code), {"economic_impact": "N/D", "legal_risk": "N/D", "impact_explanation": "N/D"})
+        impact_info = IMPACT_MAP.get(code, DEFAULT_IMPACT)
         formatted.append({
-            "economic_impact": item.get('economic_impact') or impact_info.get('economic_impact', 'N/D'),
-            "legal_risk": item.get('legal_risk') or impact_info.get('legal_risk', 'N/D'),
-            "impact_explanation": item.get('impact_explanation') or impact_info.get('impact_explanation', 'N/D'),
+            "economic_impact": item.get('economic_impact') or impact_info.get('cost', 'N/D'),
+            "legal_risk": item.get('legal_risk') or impact_info.get('risk', 'N/D'),
+            "impact_explanation": item.get('impact_explanation') or (impact_info.get('cost_line', '') + " " + impact_info.get('risk_line', '')),
             "before_after": item.get('before_after_image', ''),
             "cta": "Contratar fix: [Contacto](mailto:emilio@ranuk.dev)"
         })
