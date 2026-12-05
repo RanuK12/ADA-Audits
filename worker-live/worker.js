@@ -1471,8 +1471,43 @@ export default {
         });
       }
 
+      if (path === "/api/audit" && request.method === "GET") {
+        // 04/12/2026: los mismos hallazgos que ve el visitante en "/", en JSON, para que el mail de
+        // ADA nombre lo que encontramos en SU sitio en vez de "una cosa que vi".
+        const cleanDom = sanitizeDomain((url.searchParams.get("domain") || "").trim());
+        if (!cleanDom || !cleanDom.includes(".")) {
+          return new Response(JSON.stringify({ error: "domain" }), { status: 400, headers: { "Content-Type": "application/json" } });
+        }
+        const l = normLang(url.searchParams.get("lang") || "", acceptLang);
+        const cacheKey = new Request(`${url.origin}/__audit_cache/${encodeURIComponent(cleanDom)}/${l}`);
+        let data = null;
+        const hit = await caches.default.match(cacheKey);
+        if (hit) {
+          data = await hit.json();
+        } else {
+          data = await runWebAudit(cleanDom, l);
+          ctx.waitUntil(caches.default.put(cacheKey, new Response(JSON.stringify(data), {
+            headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=3600" },
+          })));
+        }
+        return new Response(JSON.stringify(data), { headers: { "Content-Type": "application/json; charset=utf-8" } });
+      }
+
       if (path === "/") {
         const rawDom = (url.searchParams.get("domain") || "").trim();
+        // 04/12/2026: registro de aperturas del diagnóstico. Sin esto no se sabía si alguno de los
+        // ~800 prospectos de ADA abrió el link. Se guarda en KV (90 días) con lo justo para separar
+        // personas de escáneres de seguridad del correo (ASN, UA): el filtrado fino se hace en la Mac.
+        if (rawDom && env.CLICKS) {
+          const ua = request.headers.get("user-agent") || "";
+          const cf = request.cf || {};
+          const meta = {
+            d: sanitizeDomain(rawDom), cc: cf.country || "", asn: cf.asn || 0,
+            org: String(cf.asOrganization || "").slice(0, 60), ua: ua.slice(0, 120),
+            ref: (request.headers.get("referer") || "").slice(0, 80), lang: url.searchParams.get("lang") || "",
+          };
+          ctx.waitUntil(env.CLICKS.put(`c:${Date.now()}:${meta.d}`, "", { expirationTtl: 7776000, metadata: meta }).catch(() => {}));
+        }
         const rawLang = url.searchParams.get("lang") || "";
         const l = normLang(rawLang, acceptLang);
         const cur = defaultCurrency(url.searchParams.get("currency"), rawLang || l);
