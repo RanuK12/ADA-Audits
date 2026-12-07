@@ -16,9 +16,9 @@ def format_findings(findings, visitors_per_month=1000):
         formatted.append({
             "economic_impact": item.get('economic_impact') or impact_info.get('cost', 'N/D'),
             "legal_risk": item.get('legal_risk') or impact_info.get('risk', 'N/D'),
-            "impact_explanation": item.get('impact_explanation') or (impact_info.get('cost_line', '') + " " + impact_info.get('risk_line', '')),
+            "impact_explanation": item.get('impact_explanation') or f"Perdés {impact_info.get('cost', 'N/D')}/mes por usuarios que no pueden comprar. Riesgo legal: {impact_info.get('risk', 'N/D')}",
             "before_after": item.get('before_after_image', ''),
-            "cta": "Contratar fix: [Contacto](mailto:emilio@ranuk.dev)"
+            "cta": f"Contratá el fix de este hallazgo (recuperás {impact_info.get('cost', 'N/D')}/mes): [Contacto](mailto:emilio@ranuk.dev)"
         })
     return formatted
 
