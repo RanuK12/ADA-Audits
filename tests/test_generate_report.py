@@ -116,6 +116,35 @@ def test_generate_report_empty_recommendations():
     assert "| Hallazgo 1 | High | $1.200/mes | Riesgo ADA Title III | Cada hallazgo explica su impacto en plata o riesgo legal en una línea. |" in report
 
 
+def test_generate_report_cta_specific_per_finding():
+    """Verifica que cada hallazgo tenga un CTA específico con costo del fix y riesgo legal."""
+    sample_data = {
+        "client_name": "Test Client",
+        "date": "2026-07-12",
+        "summary": "Resumen de prueba.",
+        "findings": [
+            {
+                "issue": "Hallazgo 1",
+                "severity": "High",
+                "business_impact": "Impacto 1",
+                "before": "antes 1",
+                "after": "después 1",
+                "economic_impact": "$150–$300",
+                "legal_risk": "Deserción de usuarios",
+                "impact_explanation": "Cada hallazgo explica su impacto en plata o riesgo legal en una línea.",
+            },
+        ],
+        "recommendations": ["Recomendación 1"]
+    }
+
+    report = generate_report(sample_data)
+
+    # El CTA debe ser específico: incluir costo del fix y riesgo legal de ese hallazgo
+    assert "Fix estimado: $150–$300" in report
+    assert "Riesgo legal: Deserción de usuarios" in report
+    assert "Contratar fix: [Contacto](mailto:emilio@ranuk.dev)" in report
+
+
 def test_generate_report_date_format():
     """Verifica que la fecha en el reporte coincida con el formato esperado."""
     sample_data = {
