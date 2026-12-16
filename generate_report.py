@@ -29,7 +29,18 @@ def generate_report(data, output_format='markdown', visitors_per_month=1000):
     report.append(f"**Estado:** Finalizado")
     report.append("\n## Resumen Ejecutivo")
     report.append(f"{data['summary']}")
-    
+
+    # Resumen de hallazgos críticos con impacto en plata o riesgo legal
+    critical_findings = [f for f in data['findings'] if f.get('severity') in ('Critical', 'High')]
+    if critical_findings:
+        report.append("\n### 🚨 Hallazgos críticos")
+        for item in critical_findings:
+            code = item.get('code', item['issue'].lower().replace(' ', '_').replace('-', '_'))
+            impact_info = IMPACT_MAP.get(code, DEFAULT_IMPACT)
+            cost = impact_info.get('cost', 'Consultá presupuesto')
+            risk = impact_info.get('risk', 'N/D')
+            report.append(f"- **{item['issue']}** — {cost} | {risk}")
+
     if data['findings']:
         formatted = format_findings(data['findings'], visitors_per_month)
         
